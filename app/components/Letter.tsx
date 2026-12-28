@@ -420,7 +420,7 @@ export default function Letter() {
                 What does <em>Kanna</em> like?
               </h3>
               {gate === "setup" ? (
-                <p className="lw-status err">The answer hasn&apos;t been set up on the site yet.</p>
+                <p className="lw-status err">The channel is still being set up. Check back in a minute.</p>
               ) : (
                 <form onSubmit={tryAnswer} noValidate>
                   <label htmlFor="lw-answer">Answer to open the channel</label>
