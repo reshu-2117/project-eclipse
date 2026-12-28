@@ -8,6 +8,7 @@ import OrbitalSection from "./OrbitalSection";
 import Transmission from "./Transmission";
 import BeginMission from "./BeginMission";
 import LabTeaser from "./LabTeaser";
+import Letter from "./Letter";
 import { Crew, Footer, Systems, World } from "./Sections";
 
 export default function Eclipse() {
@@ -55,6 +56,7 @@ export default function Eclipse() {
         <LabTeaser />
         <Systems />
         <Crew />
+        <Letter />
       </main>
       <Footer />
       <div className="grain" aria-hidden="true" />
