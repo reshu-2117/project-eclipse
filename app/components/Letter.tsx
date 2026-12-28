@@ -9,7 +9,7 @@ const TEXT_MAX = 1200;
 const NAME_KEY = "eclipse:my-name";
 const KEYS_KEY = "eclipse:my-keys"; // message id -> the secret that lets this browser edit or unsend it
 const SHIELD_KEY = "eclipse:shield";
-const PASS_KEY = "eclipse:channel-pass"; // the answer to the question, remembered on this device
+const PASS_KEY = "eclipse:channel-pass"; // only to clear what an earlier version saved: the answer is no longer stored
 const POLL_MS = 8_000;
 const GROUP_MS = 5 * 60_000;
 
@@ -108,6 +108,7 @@ export default function Letter() {
   const threadRef = useRef<HTMLOListElement>(null);
   const boxRef = useRef<HTMLTextAreaElement>(null);
   const firstScroll = useRef(true);
+  const lockRef = useRef<() => void>(() => {});
 
   const flash = useCallback((kind: "ok" | "err", msg: string) => setStatus({ kind, msg }), []);
 
@@ -123,35 +124,30 @@ export default function Letter() {
     setGateMsg(status === 429 || status === 503 ? d.error ?? "" : "");
   }, []);
 
-  // First visit on this device: the remembered answer (if any) opens the channel straight away
+  // Every visit starts locked: the answer is kept only in memory for this one visit, never saved.
+  // This first request carries no answer; it only tells the gate whether the channel is set up.
   useEffect(() => {
     let live = true;
-    const saved = localStorage.getItem(PASS_KEY) ?? "";
-    const open = (p: string) =>
-      fetchNotes(p)
-        .then(({ status, d }) => {
-          if (!live) return;
-          if (status === 401 || status === 429 || status === 503) {
-            if (status === 401) localStorage.removeItem(PASS_KEY);
-            return refuse(status, d);
-          }
-          apply(d);
-          setPass(p);
-          setGate("open");
-          const name = localStorage.getItem(NAME_KEY) ?? "";
-          setMyName(name);
-          setNameDraft(name);
-          setAskName(!name);
-          setKeys(readJSON(KEYS_KEY, {}));
-          setShield(readJSON(SHIELD_KEY, true));
-          if (d.error) flash("err", d.error);
-        })
-        .catch(() => live && (setGate("locked"), setGateMsg("Couldn't reach the channel. Try again.")));
-    open(saved);
+    localStorage.removeItem(PASS_KEY); // an earlier version remembered the answer; forget it
+    fetchNotes("")
+      .then(({ status, d }) => live && refuse(status, d))
+      .catch(() => live && (setGate("locked"), setGateMsg("Couldn't reach the channel. Try again.")));
     return () => {
       live = false;
     };
-  }, [apply, refuse, flash]);
+  }, [refuse]);
+
+  // Leaving the page locks it again, even if the browser keeps the page to show on Back
+  useEffect(() => {
+    const relock = () => lockRef.current();
+    const onShow = (e: PageTransitionEvent) => e.persisted && relock();
+    window.addEventListener("pagehide", relock);
+    window.addEventListener("pageshow", onShow);
+    return () => {
+      window.removeEventListener("pagehide", relock);
+      window.removeEventListener("pageshow", onShow);
+    };
+  }, []);
 
   // While open, keep listening for new messages
   useEffect(() => {
@@ -185,7 +181,6 @@ export default function Letter() {
     try {
       const { status, d } = await fetchNotes(g);
       if (status === 200) {
-        localStorage.setItem(PASS_KEY, g);
         apply(d);
         setPass(g);
         setGuess("");
@@ -218,7 +213,12 @@ export default function Letter() {
     setShowHint(false);
     setEditing(null);
     setConfirmId(null);
+    setGuess("");
+    setHeld(null);
   }
+  useEffect(() => {
+    lockRef.current = lock;
+  });
 
   // Land at the newest message
   useEffect(() => {
