@@ -1,6 +1,13 @@
 "use client";
 
+// The channel at the end of the home page. Locked behind a question, drawn as a total eclipse: each letter
+// typed lights a Baily's bead on the Moon's rim, the right answer sets off the diamond ring, and the
+// channel opens out of that light. Inside, your messages are amber lantern glass and everyone else's is
+// frost glass in their own colour, drifting over a live sky above the curve of Eclipse-01.
+
 import { useCallback, useEffect, useRef, useState, type CSSProperties, type FormEvent, type KeyboardEvent } from "react";
+import Corona from "./Corona";
+import Starfield from "./Starfield";
 
 type Note = { id: string; name: string; text: string; at: number; editedAt?: number };
 
@@ -12,6 +19,7 @@ const SHIELD_KEY = "eclipse:shield";
 const PASS_KEY = "eclipse:channel-pass"; // only to clear what an earlier version saved: the answer is no longer stored
 const POLL_MS = 8_000;
 const GROUP_MS = 5 * 60_000;
+const BEADS = 12;
 
 // Your own messages burn amber. Everyone else gets their own light, in the order they first wrote.
 const MINE = "#ffb547";
@@ -51,28 +59,27 @@ async function fetchNotes(pass: string) {
 
 // ---------- icons ----------
 const Send = () => (
-  <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
-    <path d="M4 12 20 4l-6 16-2.5-6.5L4 12Z" fill="currentColor" />
+  <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+    <path d="M12 19V5 M6 11l6-6 6 6" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />
   </svg>
 );
 const Pencil = () => (
-  <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true">
+  <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true">
     <path d="M4 20h4L19 9l-4-4L4 16v4Z M13.5 6.5l4 4" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinejoin="round" />
   </svg>
 );
 const Undo = () => (
-  <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true">
-    <path d="M9 7 4 12l5 5 M4 12h10a6 6 0 0 1 0 12h-2" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" transform="translate(0 -3)" />
+  <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true">
+    <path d="M9 4 4 9l5 5 M4 9h10a6 6 0 0 1 0 12h-3" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
   </svg>
 );
 const Eye = ({ off }: { off?: boolean }) => (
-  <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true">
+  <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true">
     <path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12Z" fill="none" stroke="currentColor" strokeWidth="1.8" />
     <circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" strokeWidth="1.8" />
     {off && <path d="M4 4l16 16" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />}
   </svg>
 );
-
 const Lock = () => (
   <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true">
     <rect x="5" y="11" width="14" height="9" rx="2" fill="none" stroke="currentColor" strokeWidth="1.8" />
@@ -80,9 +87,19 @@ const Lock = () => (
   </svg>
 );
 
+/** A Lantern: a small lit orb on its own tilted orbit. Each person is one. */
+function Orb({ name, color, size = "md" }: { name: string; color: string; size?: "sm" | "md" }) {
+  return (
+    <span className={`lw-orb lw-orb-${size}`} style={{ "--who": color } as CSSProperties} aria-hidden="true">
+      <i />
+      <b>{name.trim().charAt(0).toUpperCase()}</b>
+    </span>
+  );
+}
+
 export default function Letter() {
   const [notes, setNotes] = useState<Note[] | null>(null);
-  const [gate, setGate] = useState<"checking" | "locked" | "open" | "setup">("checking");
+  const [gate, setGate] = useState<"checking" | "locked" | "opening" | "open" | "setup">("checking");
   const [pass, setPass] = useState("");
   const [guess, setGuess] = useState("");
   const [showHint, setShowHint] = useState(false);
@@ -104,18 +121,49 @@ export default function Letter() {
   const [held, setHeld] = useState<string | null>(null);
   const [veiled, setVeiled] = useState(false);
   const [status, setStatus] = useState<{ kind: "ok" | "err"; msg: string } | null>(null);
+  const [fresh, setFresh] = useState<Set<string>>(() => new Set());
+  const [leaving, setLeaving] = useState<Set<string>>(() => new Set());
+  const [arriving, setArriving] = useState(false);
+  const [pulse, setPulse] = useState(0);
 
   const threadRef = useRef<HTMLOListElement>(null);
   const boxRef = useRef<HTMLTextAreaElement>(null);
+  const answerRef = useRef<HTMLInputElement>(null);
   const firstScroll = useRef(true);
   const lockRef = useRef<() => void>(() => {});
+  const notesRef = useRef<Note[] | null>(null);
+
+  useEffect(() => {
+    notesRef.current = notes;
+  }, [notes]);
 
   const flash = useCallback((kind: "ok" | "err", msg: string) => setStatus({ kind, msg }), []);
 
-  const apply = useCallback((d: ListReply) => {
-    setNotes(d.notes ?? []);
-    setReady(d.ready !== false);
+  const markFresh = useCallback((ids: string[]) => {
+    if (!ids.length) return;
+    setFresh((f) => new Set([...f, ...ids]));
+    setTimeout(() => {
+      setFresh((f) => {
+        const n = new Set(f);
+        ids.forEach((id) => n.delete(id));
+        return n;
+      });
+    }, 1400);
   }, []);
+
+  const apply = useCallback(
+    (d: ListReply) => {
+      const list = d.notes ?? [];
+      const prev = notesRef.current;
+      if (prev) {
+        const had = new Set(prev.map((n) => n.id));
+        markFresh(list.filter((n) => !had.has(n.id)).map((n) => n.id));
+      }
+      setNotes(list);
+      setReady(d.ready !== false);
+    },
+    [markFresh],
+  );
 
   /** What a refused answer means for the gate. */
   const refuse = useCallback((status: number, d: ListReply) => {
@@ -158,10 +206,7 @@ export default function Letter() {
       fetchNotes(pass)
         .then(({ status, d }) => {
           if (!live) return;
-          if (status === 401) {
-            localStorage.removeItem(PASS_KEY);
-            return refuse(status, d);
-          }
+          if (status === 401) return refuse(status, d);
           if (status === 200) apply(d);
         })
         .catch(() => {});
@@ -175,16 +220,18 @@ export default function Letter() {
   async function tryAnswer(e: FormEvent) {
     e.preventDefault();
     const g = guess.trim();
-    if (!g || guessing) return;
+    if (!g || guessing || gate !== "locked") return;
     setGuessing(true);
     setGateMsg("");
     try {
       const { status, d } = await fetchNotes(g);
       if (status === 200) {
-        apply(d);
+        // totality ends: the diamond ring flares, then the channel opens out of the light
+        notesRef.current = null;
+        setNotes(d.notes ?? []);
+        setReady(d.ready !== false);
         setPass(g);
-        setGuess("");
-        setGate("open");
+        setGate("opening");
         const name = localStorage.getItem(NAME_KEY) ?? "";
         setMyName(name);
         setNameDraft(name);
@@ -192,11 +239,18 @@ export default function Letter() {
         setKeys(readJSON(KEYS_KEY, {}));
         setShield(readJSON(SHIELD_KEY, true));
         firstScroll.current = true;
+        setTimeout(() => {
+          setGuess("");
+          setGate((s) => (s === "opening" ? "open" : s));
+          setArriving(true);
+          setTimeout(() => setArriving(false), 1800);
+        }, 1100);
         return;
       }
       if (d.setup) return refuse(status, d);
       setWrong((w) => w + 1);
       setGateMsg(d.error ?? "Not quite. Try again.");
+      requestAnimationFrame(() => answerRef.current?.select());
     } catch {
       setGateMsg("Couldn't reach the channel. Try again.");
     } finally {
@@ -215,6 +269,7 @@ export default function Letter() {
     setConfirmId(null);
     setGuess("");
     setHeld(null);
+    setVeiled(false);
   }
   useEffect(() => {
     lockRef.current = lock;
@@ -224,16 +279,16 @@ export default function Letter() {
   useEffect(() => {
     const el = threadRef.current;
     if (!el || !notes?.length) return;
-    const nearEnd = el.scrollHeight - el.scrollTop - el.clientHeight < 160;
+    const nearEnd = el.scrollHeight - el.scrollTop - el.clientHeight < 200;
     if (firstScroll.current || nearEnd) {
       el.scrollTop = el.scrollHeight;
       firstScroll.current = false;
     }
-  }, [notes?.length]);
+  }, [notes?.length, gate]);
 
   // Shield: hide everything when the page loses focus, is hidden, or a screenshot key is pressed
   useEffect(() => {
-    if (!shield) return;
+    if (!shield || gate !== "open") return;
     let t: ReturnType<typeof setTimeout> | undefined;
     const hide = () => setVeiled(true);
     const show = () => document.visibilityState === "visible" && document.hasFocus() && setVeiled(false);
@@ -261,7 +316,7 @@ export default function Letter() {
       window.removeEventListener("keydown", onKey);
       window.removeEventListener("keyup", onKey);
     };
-  }, [shield]);
+  }, [shield, gate]);
 
   function toggleShield() {
     const next = !shield;
@@ -289,7 +344,7 @@ export default function Letter() {
   function grow(el: HTMLTextAreaElement | null) {
     if (!el) return;
     el.style.height = "auto";
-    el.style.height = `${Math.min(el.scrollHeight, 220)}px`;
+    el.style.height = `${Math.min(el.scrollHeight, 200)}px`;
   }
 
   async function send(e?: FormEvent) {
@@ -308,8 +363,10 @@ export default function Letter() {
       const d = (await r.json()) as { note?: Note; key?: string; error?: string };
       if (!r.ok || !d.note || !d.key) throw new Error(d.error || "Couldn't send it. Try again.");
       remember({ ...keys, [d.note.id]: d.key });
+      markFresh([d.note.id]);
       setNotes((n) => [...(n ?? []).filter((x) => x.id !== d.note!.id), d.note!]);
       setText("");
+      setPulse((p) => p + 1);
       requestAnimationFrame(() => {
         grow(boxRef.current);
         const el = threadRef.current;
@@ -339,6 +396,7 @@ export default function Letter() {
       const d = (await r.json()) as { note?: Note; error?: string };
       if (!r.ok || !d.note) throw new Error(d.error || "Couldn't save the edit.");
       setNotes((n) => (n ?? []).map((x) => (x.id === d.note!.id ? d.note! : x)));
+      markFresh([d.note.id]);
       setEditing(null);
       flash("ok", "Edited.");
     } catch (err) {
@@ -360,11 +418,20 @@ export default function Letter() {
       if (r.status === 401) return lock();
       const d = (await r.json()) as { ok?: boolean; error?: string };
       if (!r.ok && r.status !== 404) throw new Error(d.error || "Couldn't unsend it.");
-      setNotes((n) => (n ?? []).filter((x) => x.id !== id));
       const next = { ...keys };
       delete next[id];
       remember(next);
       setConfirmId(null);
+      // it scatters into light first, then leaves the thread
+      setLeaving((l) => new Set(l).add(id));
+      setTimeout(() => {
+        setNotes((n) => (n ?? []).filter((x) => x.id !== id));
+        setLeaving((l) => {
+          const s = new Set(l);
+          s.delete(id);
+          return s;
+        });
+      }, 460);
       flash("ok", "Unsent. It's gone for everyone.");
     } catch (err) {
       flash("err", err instanceof Error ? err.message : "Couldn't unsend it.");
@@ -388,12 +455,16 @@ export default function Letter() {
   const lightOf = (n: Note) => (isMine(n) ? MINE : OTHERS[others.indexOf(norm(n.name)) % OTHERS.length]);
   const senders = new Set((notes ?? []).map((n) => norm(n.name))).size;
   const left = TEXT_MAX - text.length;
+  const charge = Math.min(1, text.trim().length / 60);
+  const lit = Math.min(guess.length, BEADS);
+  const locked = gate !== "open";
+
+  const list = notes ?? [];
+  const sameGroup = (a?: Note, b?: Note) =>
+    !!a && !!b && dayKey(a.at) === dayKey(b.at) && norm(a.name) === norm(b.name) && Math.abs(b.at - a.at) < GROUP_MS;
 
   return (
     <section className="section letter" id="messages" aria-labelledby="messages-title">
-      <div className="lw-eclipse" aria-hidden="true">
-        <span />
-      </div>
       <div className="wrap">
         <div className="section-head reveal">
           <p className="eyebrow">
@@ -403,334 +474,400 @@ export default function Letter() {
             Say it into the dark. <em>It stays lit.</em>
           </h2>
           <p className="lede">
-            Answer the question to open the channel. Then write your name and your message and press Enter. It shows
-            up here, under your name, for as long as the Lanterns burn. You can edit or unsend anything you sent.
+            A private channel, hidden behind an eclipse. Answer the question to open it, then write your name and
+            your message and press Enter. You can edit or unsend anything you sent.
           </p>
         </div>
 
         <div className="reveal">
-        <div className={`lw-card${shield ? " shielded" : ""}${veiled ? " veiled" : ""}`}>
-          {gate !== "open" ? (
-            <div className={`lw-gate${wrong ? " wrong" : ""}`} key={wrong}>
-              <span className="lw-ring" aria-hidden="true" />
-              <span className="lw-gate-note">
-                {gate === "checking" ? "Tuning in…" : "Channel 17 is locked"}
-              </span>
-              <h3 className="lw-gate-q">
-                What does <em>Kanna</em> like?
-              </h3>
-              {gate === "setup" ? (
-                <p className="lw-status err">The channel is still being set up. Check back in a minute.</p>
-              ) : (
-                <form onSubmit={tryAnswer} noValidate>
-                  <label htmlFor="lw-answer">Answer to open the channel</label>
-                  <div className="lw-compose">
-                    <input
-                      id="lw-answer"
-                      type="text"
-                      value={guess}
-                      onChange={(e) => setGuess(e.target.value)}
-                      placeholder="Type the answer…"
-                      autoComplete="off"
-                      autoCapitalize="off"
-                      autoCorrect="off"
-                      spellCheck={false}
-                      enterKeyHint="go"
-                      disabled={gate === "checking"}
-                    />
-                    <button
-                      type="submit"
-                      className="lw-send"
-                      aria-label="Open the channel"
-                      disabled={!guess.trim() || guessing || gate === "checking"}
-                    >
-                      {guessing ? <span className="lw-spin" aria-hidden="true" /> : <Send />}
-                    </button>
-                  </div>
-                  <span className="lw-status err" role="status" aria-live="polite">
-                    {gateMsg}
-                  </span>
-                  <div className="lw-hintbox">
-                    {showHint ? (
-                      <p>
-                        <b>Hint</b>His girl&apos;s nickname.
-                      </p>
-                    ) : (
-                      <button type="button" className="lw-link" onClick={() => setShowHint(true)}>
-                        Need a hint?
-                      </button>
-                    )}
-                  </div>
-                </form>
-              )}
-            </div>
-          ) : (
-          <>
-          <div className="lw-bar">
-            <span className="lw-freq">
-              <i aria-hidden="true" />
-              <i aria-hidden="true" />
-              <i aria-hidden="true" />
-              <span>
-                CHANNEL 17
-                <em>
-                  {notes === null
-                    ? "Tuning…"
-                    : `${notes.length} ${notes.length === 1 ? "message" : "messages"} · ${senders} ${senders === 1 ? "voice" : "voices"}`}
-                </em>
-              </span>
+          <div
+            className={`lw-card${shield ? " shielded" : ""}${veiled ? " veiled" : ""}${locked ? " is-locked" : " is-open"}`}
+          >
+            <span className="lw-corners" aria-hidden="true">
+              <i />
+              <i />
+              <i />
+              <i />
             </span>
-            <span className="lw-bar-right">
-              <span className="lw-live">
-                <i aria-hidden="true" /> LIVE
-              </span>
-              <button
-                type="button"
-                className="lw-shield"
-                aria-pressed={shield}
-                onClick={toggleShield}
-                title={shield ? "Messages are blurred until you press and hold one" : "Turn on the screenshot shield"}
-              >
-                <Eye off={shield} /> <span className="lw-label">{shield ? "Shield on" : "Shield off"}</span>
-              </button>
-              <button type="button" className="lw-lock" onClick={lock} title="Lock the channel on this device">
-                <Lock /> <span className="lw-label">Lock</span>
-              </button>
-            </span>
-          </div>
 
-          <div className="lw-screen">
-            <ol
-              className="lw-thread"
-              ref={threadRef}
-              aria-label="Messages"
-              onContextMenu={(e) => shield && e.preventDefault()}
-            >
-              {notes === null && (
-                <li className="lw-empty">
-                  <span className="lw-dots" aria-hidden="true">
-                    <i />
-                    <i />
-                    <i />
-                  </span>
-                  Tuning in…
-                </li>
-              )}
-              {notes !== null && notes.length === 0 && (
-                <li className="lw-empty">
-                  <span className="lw-ring" aria-hidden="true" />
-                  The channel is quiet.
-                  <small>The first message is yours.</small>
-                </li>
-              )}
-              {(notes ?? []).map((n, i) => {
-                const prev = notes![i - 1];
-                const newDay = !prev || dayKey(prev.at) !== dayKey(n.at);
-                const joined = !newDay && prev && norm(prev.name) === norm(n.name) && n.at - prev.at < GROUP_MS;
-                const mine = isMine(n);
-                const canChange = Boolean(keys[n.id]);
-                const isEditing = editing?.id === n.id;
-                const isConfirm = confirmId === n.id;
-                const hidden = shield && held !== n.id && !isEditing;
-                const style = { "--who": lightOf(n) } as CSSProperties;
-                return (
-                  <li key={n.id} className="lw-row">
-                    {newDay && (
-                      <div className="lw-day">
-                        <span>{dayLabel(n.at)}</span>
-                      </div>
-                    )}
-                    <div
-                      className={`lw-msg${mine ? " mine" : ""}${joined ? " joined" : ""}${isEditing ? " editing" : ""}`}
-                      style={style}
-                    >
-                      <span className="lw-avatar" aria-hidden="true">
-                        {n.name.trim().charAt(0).toUpperCase()}
-                      </span>
-                      <div className="lw-stack">
-                        {!joined && (
-                          <div className="lw-who">
-                            <b>{n.name}</b>
-                            {mine && <span className="lw-you">you</span>}
-                          </div>
-                        )}
-                        <div
-                          className={`lw-bubble${hidden ? " blurred" : ""}`}
-                          tabIndex={shield && !isEditing ? 0 : undefined}
-                          onPointerDown={() => shield && !isEditing && setHeld(n.id)}
-                          onPointerUp={() => setHeld(null)}
-                          onPointerLeave={() => setHeld(null)}
-                          onPointerCancel={() => setHeld(null)}
-                          onKeyDown={(e) => shield && e.key === " " && (e.preventDefault(), setHeld(n.id))}
-                          onKeyUp={(e) => e.key === " " && setHeld(null)}
-                          onBlur={() => setHeld(null)}
-                          aria-label={hidden ? `Message from ${n.name}. Press and hold to read.` : undefined}
-                        >
-                          {isEditing ? (
-                            <div className="lw-edit">
-                              <textarea
-                                value={editing.text}
-                                maxLength={TEXT_MAX}
-                                autoFocus
-                                ref={(el) => grow(el)}
-                                onChange={(e) => {
-                                  setEditing({ id: n.id, text: e.target.value });
-                                  grow(e.target);
-                                }}
-                                onKeyDown={(e) => {
-                                  if (e.key === "Escape") setEditing(null);
-                                  if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
-                                    e.preventDefault();
-                                    saveEdit();
-                                  }
-                                }}
-                                aria-label="Edit your message"
-                              />
-                              <div className="lw-edit-actions">
-                                <span>Enter to save · Esc to cancel</span>
-                                <button type="button" className="lw-chip" onClick={() => setEditing(null)}>
-                                  Cancel
-                                </button>
-                                <button
-                                  type="button"
-                                  className="lw-chip solid"
-                                  onClick={saveEdit}
-                                  disabled={busyId === n.id}
-                                >
-                                  {busyId === n.id ? "Saving…" : "Save"}
-                                </button>
-                              </div>
-                            </div>
-                          ) : (
-                            <p>{n.text}</p>
-                          )}
-                          {hidden && <span className="lw-hold">Press and hold to read</span>}
-                        </div>
-                        <div className="lw-meta">
-                          <time dateTime={new Date(n.at).toISOString()}>{clock(n.at)}</time>
-                          {n.editedAt && <span>· edited</span>}
-                          {canChange && !isEditing && !isConfirm && (
-                            <span className="lw-tools">
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setConfirmId(null);
-                                  setEditing({ id: n.id, text: n.text });
-                                }}
-                              >
-                                <Pencil /> Edit
-                              </button>
-                              <button type="button" onClick={() => setConfirmId(n.id)}>
-                                <Undo /> Unsend
-                              </button>
-                            </span>
-                          )}
-                          {isConfirm && (
-                            <span className="lw-confirm" role="alert">
-                              Unsend for everyone?
-                              <button type="button" className="lw-chip" onClick={() => setConfirmId(null)}>
-                                Keep
-                              </button>
-                              <button
-                                type="button"
-                                className="lw-chip danger"
-                                onClick={() => unsend(n.id)}
-                                disabled={busyId === n.id}
-                              >
-                                {busyId === n.id ? "Unsending…" : "Unsend"}
-                              </button>
-                            </span>
-                          )}
-                        </div>
-                      </div>
-                    </div>
-                  </li>
-                );
-              })}
-            </ol>
-            <div className="lw-veil" aria-hidden={!veiled} onClick={() => setVeiled(false)}>
-              <span className="lw-ring" aria-hidden="true" />
-              <b>Channel hidden</b>
-              <small>The shield hides messages while you&apos;re away. Click here to come back.</small>
-            </div>
-          </div>
-
-          <form className="lw-form" onSubmit={send} noValidate>
-            {askName ? (
-              <div className="lw-namebar">
-                <label htmlFor="lw-name">First, who&apos;s writing?</label>
-                <div className="lw-compose">
-                  <input
-                    id="lw-name"
-                    type="text"
-                    value={nameDraft}
-                    maxLength={NAME_MAX}
-                    onChange={(e) => setNameDraft(e.target.value)}
-                    placeholder="Your name"
-                    autoComplete="nickname"
-                    enterKeyHint="next"
-                  />
-                  <button type="submit" className="lw-send" aria-label="Save name" disabled={!nameDraft.trim()}>
-                    <Send />
-                  </button>
+            {locked ? (
+              <div className={`lw-gate${gate === "opening" ? " opening" : ""}`}>
+                <Corona
+                  className="lw-corona"
+                  beads={gate === "opening" ? BEADS : lit}
+                  maxBeads={BEADS}
+                  flare={gate === "opening" ? 1 : 0}
+                  errorKey={wrong}
+                  moon={0.14}
+                  cy={0.3}
+                  power={gate === "checking" ? 0.55 : 1}
+                />
+                <div className="lw-gate-hud" aria-hidden="true">
+                  <span>CH-17 · ECLIPSE-01</span>
+                  <span>{gate === "checking" ? "ACQUIRING…" : gate === "opening" ? "THIRD CONTACT" : "TOTALITY · LOCKED"}</span>
                 </div>
+                <div className="lw-gate-body">
+                  <span className="lw-gate-note">
+                    {gate === "checking"
+                      ? "Tuning in…"
+                      : gate === "opening"
+                        ? "The light returns"
+                        : "This channel is held in totality"}
+                  </span>
+                  <h3 className="lw-gate-q">
+                    What does <em>Kanna</em> like?
+                  </h3>
+                  {gate === "setup" ? (
+                    <p className="lw-gate-sub err">The channel is still being set up. Check back in a minute.</p>
+                  ) : (
+                    <form onSubmit={tryAnswer} noValidate className={`lw-answer${wrong ? " wrong" : ""}`} key={wrong}>
+                      <label htmlFor="lw-answer" className="sr-only">
+                        Answer to open the channel
+                      </label>
+                      <div className="lw-answer-row">
+                        <input
+                          id="lw-answer"
+                          ref={answerRef}
+                          type="text"
+                          value={guess}
+                          onChange={(e) => {
+                            setGuess(e.target.value);
+                            if (gateMsg) setGateMsg("");
+                          }}
+                          placeholder="your answer"
+                          autoComplete="off"
+                          autoCapitalize="off"
+                          autoCorrect="off"
+                          spellCheck={false}
+                          enterKeyHint="go"
+                          disabled={gate !== "locked"}
+                        />
+                        <button
+                          type="submit"
+                          className="lw-go"
+                          aria-label="Open the channel"
+                          disabled={!guess.trim() || guessing || gate !== "locked"}
+                        >
+                          {guessing ? <span className="lw-spin" aria-hidden="true" /> : <Send />}
+                        </button>
+                      </div>
+                      <span className="lw-answer-line" aria-hidden="true">
+                        <span style={{ transform: `scaleX(${lit / BEADS})` }} />
+                      </span>
+                      <p className={`lw-gate-sub${gateMsg ? " err" : ""}`} role="status" aria-live="polite">
+                        {gateMsg ||
+                          (guess.trim() ? (
+                            <>
+                              Press <kbd>Enter</kbd> to end the eclipse
+                            </>
+                          ) : (
+                            "Every letter lights the rim"
+                          ))}
+                      </p>
+                      <div className="lw-hintbox">
+                        {showHint ? (
+                          <p className="lw-hint-text">
+                            <b>Hint</b>
+                            <span>His girl&apos;s nickname.</span>
+                          </p>
+                        ) : (
+                          <button type="button" className="lw-hint-btn" onClick={() => setShowHint(true)}>
+                            Need a hint?
+                          </button>
+                        )}
+                      </div>
+                    </form>
+                  )}
+                </div>
+                <span className="lw-whiteout" aria-hidden="true" />
               </div>
             ) : (
               <>
-                <div className="lw-as">
-                  <span className="lw-avatar sm" style={{ "--who": MINE } as CSSProperties} aria-hidden="true">
-                    {myName.charAt(0).toUpperCase()}
+                <div className="lw-bar">
+                  <span className="lw-title">
+                    <span className="lw-glyph" aria-hidden="true" />
+                    <span>
+                      <b>Channel 17</b>
+                      <em>
+                        {notes === null
+                          ? "Tuning…"
+                          : `${notes.length} ${notes.length === 1 ? "message" : "messages"} · ${senders} ${senders === 1 ? "voice" : "voices"}`}
+                      </em>
+                    </span>
                   </span>
-                  Writing as <b>{myName}</b>
-                  <button type="button" className="lw-link" onClick={() => setAskName(true)}>
-                    change
-                  </button>
+                  <span className="lw-bar-right">
+                    <span className="lw-live">
+                      <i aria-hidden="true" /> Live
+                    </span>
+                    <button
+                      type="button"
+                      className="lw-pill"
+                      aria-pressed={shield}
+                      onClick={toggleShield}
+                      title={shield ? "Messages stay blurred until you press and hold one" : "Turn on the screenshot shield"}
+                    >
+                      <Eye off={shield} /> <span className="lw-label">{shield ? "Shield on" : "Shield off"}</span>
+                    </button>
+                    <button type="button" className="lw-pill" onClick={lock} title="Lock the channel again">
+                      <Lock /> <span className="lw-label">Lock</span>
+                    </button>
+                  </span>
                 </div>
-                <div className="lw-compose">
-                  <textarea
-                    ref={boxRef}
-                    value={text}
-                    maxLength={TEXT_MAX}
-                    rows={1}
-                    onChange={(e) => {
-                      setText(e.target.value);
-                      grow(e.target);
-                    }}
-                    onKeyDown={onComposerKey}
-                    placeholder="Type a message…"
-                    aria-label="Your message"
-                    enterKeyHint="send"
-                  />
-                  <button
-                    type="submit"
-                    className="lw-send"
-                    aria-label="Send"
-                    disabled={sending || !text.trim() || !ready}
+
+                <div className="lw-screen">
+                  <Starfield className="lw-stars" />
+                  <span className="lw-horizon" aria-hidden="true" />
+                  <ol
+                    className={`lw-thread${arriving ? " arriving" : ""}`}
+                    ref={threadRef}
+                    aria-label="Messages"
+                    onContextMenu={(e) => shield && e.preventDefault()}
                   >
-                    {sending ? <span className="lw-spin" aria-hidden="true" /> : <Send />}
-                  </button>
+                    {list.length === 0 && (
+                      <li className="lw-empty">
+                        <span className="lw-glyph lg" aria-hidden="true" />
+                        <span>The channel is quiet.</span>
+                        <small>Say the first thing into the dark.</small>
+                      </li>
+                    )}
+                    {list.map((n, i) => {
+                      const prev = list[i - 1];
+                      const next = list[i + 1];
+                      const newDay = !prev || dayKey(prev.at) !== dayKey(n.at);
+                      const joinPrev = sameGroup(prev, n);
+                      const joinNext = sameGroup(n, next);
+                      const pos = joinPrev ? (joinNext ? "mid" : "last") : joinNext ? "first" : "solo";
+                      const mine = isMine(n);
+                      const canChange = Boolean(keys[n.id]);
+                      const isEditing = editing?.id === n.id;
+                      const isConfirm = confirmId === n.id;
+                      const hidden = shield && held !== n.id && !isEditing;
+                      const style = {
+                        "--who": lightOf(n),
+                        "--i": Math.max(0, Math.min(14, list.length - 1 - i)),
+                      } as CSSProperties;
+                      const cls = [
+                        "lw-msg",
+                        mine ? "mine" : "theirs",
+                        `g-${pos}`,
+                        isEditing ? "editing" : "",
+                        fresh.has(n.id) ? "fresh" : "",
+                        leaving.has(n.id) ? "leaving" : "",
+                      ]
+                        .filter(Boolean)
+                        .join(" ");
+                      return (
+                        <li key={n.id} className="lw-row">
+                          {newDay && (
+                            <div className="lw-day">
+                              <span>{dayLabel(n.at)}</span>
+                            </div>
+                          )}
+                          <div className={cls} style={style}>
+                            <span className="lw-orb-slot">
+                              {(pos === "solo" || pos === "last") && <Orb name={n.name} color={lightOf(n)} />}
+                            </span>
+                            <div className="lw-stack">
+                              {(pos === "solo" || pos === "first") && (
+                                <div className="lw-who">
+                                  <b>{n.name}</b>
+                                  {mine && <span className="lw-you">you</span>}
+                                </div>
+                              )}
+                              <div
+                                className={`lw-bubble${hidden ? " blurred" : ""}`}
+                                tabIndex={shield && !isEditing ? 0 : undefined}
+                                onPointerDown={() => shield && !isEditing && setHeld(n.id)}
+                                onPointerUp={() => setHeld(null)}
+                                onPointerLeave={() => setHeld(null)}
+                                onPointerCancel={() => setHeld(null)}
+                                onKeyDown={(e) => shield && e.key === " " && (e.preventDefault(), setHeld(n.id))}
+                                onKeyUp={(e) => e.key === " " && setHeld(null)}
+                                onBlur={() => setHeld(null)}
+                                aria-label={hidden ? `Message from ${n.name}. Press and hold to read.` : undefined}
+                              >
+                                {isEditing ? (
+                                  <div className="lw-edit">
+                                    <textarea
+                                      value={editing.text}
+                                      maxLength={TEXT_MAX}
+                                      autoFocus
+                                      ref={(el) => grow(el)}
+                                      onChange={(e) => {
+                                        setEditing({ id: n.id, text: e.target.value });
+                                        grow(e.target);
+                                      }}
+                                      onKeyDown={(e) => {
+                                        if (e.key === "Escape") setEditing(null);
+                                        if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                                          e.preventDefault();
+                                          saveEdit();
+                                        }
+                                      }}
+                                      aria-label="Edit your message"
+                                    />
+                                    <div className="lw-edit-actions">
+                                      <span>
+                                        <kbd>Enter</kbd> save · <kbd>Esc</kbd> cancel
+                                      </span>
+                                      <button type="button" className="lw-chip" onClick={() => setEditing(null)}>
+                                        Cancel
+                                      </button>
+                                      <button
+                                        type="button"
+                                        className="lw-chip solid"
+                                        onClick={saveEdit}
+                                        disabled={busyId === n.id}
+                                      >
+                                        {busyId === n.id ? "Saving…" : "Save"}
+                                      </button>
+                                    </div>
+                                  </div>
+                                ) : (
+                                  <p>{n.text}</p>
+                                )}
+                                {hidden && (
+                                  <span className="lw-hold">
+                                    <Eye /> Hold to read
+                                  </span>
+                                )}
+                              </div>
+                              <div className="lw-meta">
+                                <time dateTime={new Date(n.at).toISOString()}>{clock(n.at)}</time>
+                                {n.editedAt && <span className="lw-edited">edited</span>}
+                                {canChange && !isEditing && !isConfirm && (
+                                  <span className="lw-tools">
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setConfirmId(null);
+                                        setEditing({ id: n.id, text: n.text });
+                                      }}
+                                    >
+                                      <Pencil /> Edit
+                                    </button>
+                                    <button type="button" className="danger" onClick={() => setConfirmId(n.id)}>
+                                      <Undo /> Unsend
+                                    </button>
+                                  </span>
+                                )}
+                                {isConfirm && (
+                                  <span className="lw-confirm" role="alert">
+                                    Unsend for everyone?
+                                    <button type="button" className="lw-chip" onClick={() => setConfirmId(null)}>
+                                      Keep
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="lw-chip danger"
+                                      onClick={() => unsend(n.id)}
+                                      disabled={busyId === n.id}
+                                    >
+                                      {busyId === n.id ? "Unsending…" : "Unsend"}
+                                    </button>
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                          </div>
+                        </li>
+                      );
+                    })}
+                  </ol>
+                  <div className="lw-veil" aria-hidden={!veiled} onClick={() => setVeiled(false)}>
+                    {veiled && <Corona className="lw-veil-corona" moon={0.13} cy={0.42} power={0.9} />}
+                    <div className="lw-veil-text">
+                      <b>Totality</b>
+                      <small>The shield covers the channel while you&apos;re away. Click to bring the light back.</small>
+                    </div>
+                  </div>
                 </div>
+
+                <form className="lw-form" onSubmit={send} noValidate>
+                  {askName ? (
+                    <div className="lw-namebar">
+                      <label htmlFor="lw-name">Before you transmit, who&apos;s writing?</label>
+                      <div className="lw-compose">
+                        <input
+                          id="lw-name"
+                          type="text"
+                          value={nameDraft}
+                          maxLength={NAME_MAX}
+                          onChange={(e) => setNameDraft(e.target.value)}
+                          placeholder="Your name"
+                          autoComplete="nickname"
+                          enterKeyHint="next"
+                          autoFocus
+                        />
+                        <button
+                          type="submit"
+                          className="lw-send"
+                          style={{ "--charge": nameDraft.trim() ? 1 : 0 } as CSSProperties}
+                          aria-label="Save name"
+                          disabled={!nameDraft.trim()}
+                        >
+                          <Send />
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <>
+                      <div className="lw-as">
+                        <Orb name={myName} color={MINE} size="sm" />
+                        <span>
+                          Transmitting as <b>{myName}</b>
+                        </span>
+                        <button type="button" className="lw-link" onClick={() => setAskName(true)}>
+                          change
+                        </button>
+                      </div>
+                      <div className="lw-compose">
+                        <textarea
+                          ref={boxRef}
+                          value={text}
+                          maxLength={TEXT_MAX}
+                          rows={1}
+                          onChange={(e) => {
+                            setText(e.target.value);
+                            grow(e.target);
+                          }}
+                          onKeyDown={onComposerKey}
+                          placeholder="Say something into the dark…"
+                          aria-label="Your message"
+                          enterKeyHint="send"
+                        />
+                        <button
+                          type="submit"
+                          className="lw-send"
+                          key={pulse}
+                          style={{ "--charge": charge } as CSSProperties}
+                          aria-label="Send"
+                          disabled={sending || !text.trim() || !ready}
+                        >
+                          {sending ? <span className="lw-spin" aria-hidden="true" /> : <Send />}
+                        </button>
+                      </div>
+                    </>
+                  )}
+                  <label className="lw-trap" aria-hidden="true">
+                    Website
+                    <input type="text" tabIndex={-1} autoComplete="off" value={trap} onChange={(e) => setTrap(e.target.value)} />
+                  </label>
+                  <div className="lw-foot">
+                    <span className={`lw-status${status ? ` ${status.kind}` : ""}`} role="status" aria-live="polite">
+                      {!ready ? "Messages can't be saved yet: storage isn't connected." : status?.msg}
+                    </span>
+                    {!askName && (
+                      <span className="lw-keys">
+                        <kbd>Enter</kbd> send · <kbd>Shift</kbd>+<kbd>Enter</kbd> new line
+                        {left < 200 && <b className={left < 50 ? "low" : ""}> · {left} left</b>}
+                      </span>
+                    )}
+                  </div>
+                </form>
               </>
             )}
-            <label className="lw-trap" aria-hidden="true">
-              Website
-              <input type="text" tabIndex={-1} autoComplete="off" value={trap} onChange={(e) => setTrap(e.target.value)} />
-            </label>
-            <div className="lw-foot">
-              <span className={`lw-status${status ? ` ${status.kind}` : ""}`} role="status" aria-live="polite">
-                {!ready ? "Messages can't be saved yet: storage isn't connected." : status?.msg}
-              </span>
-              {!askName && (
-                <span className="lw-hint">
-                  <kbd>Enter</kbd> send · <kbd>Shift</kbd>+<kbd>Enter</kbd> new line
-                  {left < 200 && <b className={left < 50 ? "low" : ""}> · {left} left</b>}
-                </span>
-              )}
-            </div>
-          </form>
-          </>
-          )}
-        </div>
+          </div>
         </div>
       </div>
     </section>
