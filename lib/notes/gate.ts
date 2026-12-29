@@ -45,3 +45,18 @@ export function tooManyGuesses(ip: string) {
 export function noteWrongGuess(ip: string) {
   wrong.set(ip, [...(wrong.get(ip) ?? []), Date.now()]);
 }
+
+/** Every request must carry the code. Returns a refusal, or null when the channel is open. */
+export function refuse(request: Request): Response | null {
+  const ip = ipOf(request);
+  if (tooManyGuesses(ip)) {
+    return Response.json({ locked: true, error: "Too many wrong codes. Wait ten minutes and try again." }, { status: 429 });
+  }
+  const g = checkGate(request);
+  if (g === "open") return null;
+  if (g === "setup") {
+    return Response.json({ locked: true, setup: true, error: "The channel's code isn't set up yet." }, { status: 503 });
+  }
+  if (request.headers.get("x-channel-key")) noteWrongGuess(ip);
+  return Response.json({ locked: true, error: "Not quite. Try again." }, { status: 401 });
+}

@@ -1,70 +1,50 @@
 import { connection } from "next/server";
-import { checkGate, ipOf, noteWrongGuess, tooManyGuesses } from "@/lib/notes/gate";
+import { ipOf, refuse } from "@/lib/notes/gate";
 import {
   addNote,
   cleanNote,
   cleanText,
+  deviceId,
   editNote,
   listNotes,
-  NotAllowed,
-  NotFound,
+  pulse,
   removeNote,
   StorageMissing,
   storageReady,
   validId,
 } from "@/lib/notes/store";
+import { body, fail } from "./shared";
 
-// A light per-instance limit: one new message every 5 s from the same address
-const lastPost = new Map<string, number>();
-const GAP_MS = 5_000;
+// A light per-instance limit: at most 12 new messages every 20 s from one address
+const WINDOW_MS = 20_000;
+const MAX_POSTS = 12;
+const posts = new Map<string, number[]>();
 
-const NOT_SET_UP = "Messages can't be saved yet: the site's storage isn't connected.";
-
-function fail(e: unknown) {
-  if (e instanceof StorageMissing) return Response.json({ error: NOT_SET_UP }, { status: 503 });
-  if (e instanceof NotFound) return Response.json({ error: "That message is already gone." }, { status: 404 });
-  if (e instanceof NotAllowed) return Response.json({ error: "Only the person who sent it can change it." }, { status: 403 });
-  return Response.json({ error: "Something went wrong. Try again." }, { status: 502 });
-}
-
-/** Every request must answer the question first. Returns a refusal, or null when the channel is open. */
-function gate(request: Request): Response | null {
-  const ip = ipOf(request);
-  if (tooManyGuesses(ip)) {
-    return Response.json({ locked: true, error: "Too many wrong answers. Wait ten minutes and try again." }, { status: 429 });
-  }
-  const g = checkGate(request);
-  if (g === "open") return null;
-  if (g === "setup") {
-    return Response.json({ locked: true, setup: true, error: "The channel's answer isn't set up yet." }, { status: 503 });
-  }
-  if (request.headers.get("x-channel-key")) noteWrongGuess(ip);
-  return Response.json({ locked: true, error: "Not quite. Try again." }, { status: 401 });
-}
-
-async function body(request: Request): Promise<Record<string, unknown> | null> {
-  try {
-    const b = await request.json();
-    return b && typeof b === "object" ? (b as Record<string, unknown>) : null;
-  } catch {
-    return null;
-  }
-}
-
+/**
+ * The chat, oldest first. With ?v=<version>, answers { same: true } when nothing has changed since, so the page
+ * can poll often for almost nothing. Always says who is typing and how far each person has read.
+ */
 export async function GET(request: Request) {
   await connection();
-  const refused = gate(request);
+  const refused = refuse(request);
   if (refused) return refused;
+  const me = deviceId(request.headers.get("x-device"));
+  const v = new URL(request.url).searchParams.get("v");
   try {
-    return Response.json({ notes: await listNotes(), ready: storageReady() });
+    if (v !== null) {
+      const p = await pulse();
+      if (String(p.ver) === v) return Response.json({ same: true, ...p, me, ready: true });
+    }
+    return Response.json({ ...(await listNotes()), me, ready: storageReady() });
   } catch (e) {
-    if (e instanceof StorageMissing) return Response.json({ notes: [], ready: false });
+    if (e instanceof StorageMissing) return Response.json({ notes: [], ready: false, me });
     return Response.json({ notes: [], ready: true, error: "Couldn't load messages." }, { status: 502 });
   }
 }
 
+/** Send: { name, text, replyTo?, att?: { name, type, data (base64), w?, h?, thumb? } } */
 export async function POST(request: Request) {
-  const refused = gate(request);
+  const refused = refuse(request);
   if (refused) return refused;
   const b = await body(request);
   if (!b) return Response.json({ error: "Bad request." }, { status: 400 });
@@ -73,12 +53,13 @@ export async function POST(request: Request) {
 
   const ip = ipOf(request);
   const now = Date.now();
-  if (now - (lastPost.get(ip) ?? 0) < GAP_MS) {
-    return Response.json({ error: "One moment. Try again in a few seconds." }, { status: 429 });
+  const recent = (posts.get(ip) ?? []).filter((t) => now - t < WINDOW_MS);
+  if (recent.length >= MAX_POSTS) {
+    return Response.json({ error: "That's a lot at once. Give it a few seconds." }, { status: 429 });
   }
   try {
-    const out = await addNote(clean.name, clean.text);
-    lastPost.set(ip, now);
+    const out = await addNote(clean.name, clean.text, { replyTo: clean.replyTo, upload: clean.upload });
+    posts.set(ip, [...recent, now]);
     return Response.json(out);
   } catch (e) {
     return fail(e);
@@ -87,11 +68,11 @@ export async function POST(request: Request) {
 
 /** Edit: { id, key, text } */
 export async function PATCH(request: Request) {
-  const refused = gate(request);
+  const refused = refuse(request);
   if (refused) return refused;
   const b = await body(request);
   if (!b || !validId(b.id)) return Response.json({ error: "Bad request." }, { status: 400 });
-  const t = cleanText(b.text);
+  const t = cleanText(b.text, true);
   if ("error" in t) return Response.json({ error: t.error }, { status: 400 });
   try {
     return Response.json({ note: await editNote(b.id, b.key, t.text) });
@@ -102,7 +83,7 @@ export async function PATCH(request: Request) {
 
 /** Unsend: { id, key } */
 export async function DELETE(request: Request) {
-  const refused = gate(request);
+  const refused = refuse(request);
   if (refused) return refused;
   const b = await body(request);
   if (!b || !validId(b.id)) return Response.json({ error: "Bad request." }, { status: 400 });
