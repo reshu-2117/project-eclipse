@@ -1,13 +1,14 @@
 "use client";
 
-// The channel at the end of the home page. Locked behind a question, drawn as a total eclipse: each letter
-// typed lights a Baily's bead on the Moon's rim, the right answer sets off the diamond ring, and the
-// channel opens out of that light. Inside, your messages are amber lantern glass and everyone else's is
+// The channel at the end of the home page. Locked behind a 4-digit code, keyed into a receiver tuned to
+// Lantern 17 (Tuner.tsx): each digit pulls its carrier out of the noise, and the right code is frame sync,
+// after which the channel opens. Inside, your messages are amber lantern glass and everyone else's is
 // frost glass in their own colour, drifting over a live sky above the curve of Eclipse-01.
 
 import { useCallback, useEffect, useRef, useState, type CSSProperties, type FormEvent, type KeyboardEvent } from "react";
 import Corona from "./Corona";
 import Starfield from "./Starfield";
+import Tuner from "./Tuner";
 
 type Note = { id: string; name: string; text: string; at: number; editedAt?: number };
 
@@ -16,10 +17,11 @@ const TEXT_MAX = 1200;
 const NAME_KEY = "eclipse:my-name";
 const KEYS_KEY = "eclipse:my-keys"; // message id -> the secret that lets this browser edit or unsend it
 const SHIELD_KEY = "eclipse:shield";
-const PASS_KEY = "eclipse:channel-pass"; // only to clear what an earlier version saved: the answer is no longer stored
+const PASS_KEY = "eclipse:channel-pass"; // only to clear what an earlier version saved: the code is never stored
 const POLL_MS = 8_000;
 const GROUP_MS = 5 * 60_000;
-const BEADS = 12;
+const CODE_LEN = 4;
+const OPEN_MS = 2200; // frame sync holds this long before the channel opens
 
 // Your own messages burn amber. Everyone else gets their own light, in the order they first wrote.
 const MINE = "#ffb547";
@@ -102,7 +104,6 @@ export default function Letter() {
   const [gate, setGate] = useState<"checking" | "locked" | "opening" | "open" | "setup">("checking");
   const [pass, setPass] = useState("");
   const [guess, setGuess] = useState("");
-  const [showHint, setShowHint] = useState(false);
   const [wrong, setWrong] = useState(0);
   const [gateMsg, setGateMsg] = useState("");
   const [guessing, setGuessing] = useState(false);
@@ -217,9 +218,16 @@ export default function Letter() {
     };
   }, [gate, pass, apply, refuse]);
 
-  async function tryAnswer(e: FormEvent) {
-    e.preventDefault();
-    const g = guess.trim();
+  function keyCode(v: string) {
+    const c = v.replace(/\D/g, "").slice(0, CODE_LEN);
+    if (guessing || gate !== "locked") return;
+    setGuess(c);
+    if (gateMsg) setGateMsg("");
+    if (c.length === CODE_LEN) tryAnswer(c);
+  }
+
+  async function tryAnswer(code = guess) {
+    const g = code.trim();
     if (!g || guessing || gate !== "locked") return;
     setGuessing(true);
     setGateMsg("");
@@ -244,13 +252,16 @@ export default function Letter() {
           setGate((s) => (s === "opening" ? "open" : s));
           setArriving(true);
           setTimeout(() => setArriving(false), 1800);
-        }, 1100);
+        }, window.matchMedia("(prefers-reduced-motion: reduce)").matches ? 300 : OPEN_MS);
         return;
       }
       if (d.setup) return refuse(status, d);
       setWrong((w) => w + 1);
-      setGateMsg(d.error ?? "Not quite. Try again.");
-      requestAnimationFrame(() => answerRef.current?.select());
+      setGateMsg(status === 429 ? d.error ?? "" : "No lock · that code was rejected · try again");
+      setTimeout(() => {
+        setGuess("");
+        requestAnimationFrame(() => answerRef.current?.focus({ preventScroll: true }));
+      }, 1000);
     } catch {
       setGateMsg("Couldn't reach the channel. Try again.");
     } finally {
@@ -264,7 +275,6 @@ export default function Letter() {
     setNotes(null);
     setGate("locked");
     setGateMsg("");
-    setShowHint(false);
     setEditing(null);
     setConfirmId(null);
     setGuess("");
@@ -456,7 +466,6 @@ export default function Letter() {
   const senders = new Set((notes ?? []).map((n) => norm(n.name))).size;
   const left = TEXT_MAX - text.length;
   const charge = Math.min(1, text.trim().length / 60);
-  const lit = Math.min(guess.length, BEADS);
   const locked = gate !== "open";
 
   const list = notes ?? [];
@@ -474,8 +483,8 @@ export default function Letter() {
             Say it into the dark. <em>It stays lit.</em>
           </h2>
           <p className="lede">
-            A private channel, hidden behind an eclipse. Answer the question to open it, then write your name and
-            your message and press Enter. You can edit or unsend anything you sent.
+            A private channel on Lantern 17&apos;s relay. Key the code to tune it in, then write your name and your
+            message and press Enter. You can edit or unsend anything you sent.
           </p>
         </div>
 
@@ -491,96 +500,16 @@ export default function Letter() {
             </span>
 
             {locked ? (
-              <div className={`lw-gate${gate === "opening" ? " opening" : ""}`}>
-                <Corona
-                  className="lw-corona"
-                  beads={gate === "opening" ? BEADS : lit}
-                  maxBeads={BEADS}
-                  flare={gate === "opening" ? 1 : 0}
-                  errorKey={wrong}
-                  moon={0.14}
-                  cy={0.3}
-                  power={gate === "checking" ? 0.55 : 1}
-                />
-                <div className="lw-gate-hud" aria-hidden="true">
-                  <span>CH-17 · ECLIPSE-01</span>
-                  <span>{gate === "checking" ? "ACQUIRING…" : gate === "opening" ? "THIRD CONTACT" : "TOTALITY · LOCKED"}</span>
-                </div>
-                <div className="lw-gate-body">
-                  <span className="lw-gate-note">
-                    {gate === "checking"
-                      ? "Tuning in…"
-                      : gate === "opening"
-                        ? "The light returns"
-                        : "This channel is held in totality"}
-                  </span>
-                  <h3 className="lw-gate-q">
-                    What does <em>Kanna</em> like?
-                  </h3>
-                  {gate === "setup" ? (
-                    <p className="lw-gate-sub err">The channel is still being set up. Check back in a minute.</p>
-                  ) : (
-                    <form onSubmit={tryAnswer} noValidate className={`lw-answer${wrong ? " wrong" : ""}`} key={wrong}>
-                      <label htmlFor="lw-answer" className="sr-only">
-                        Answer to open the channel
-                      </label>
-                      <div className="lw-answer-row">
-                        <input
-                          id="lw-answer"
-                          ref={answerRef}
-                          type="text"
-                          value={guess}
-                          onChange={(e) => {
-                            setGuess(e.target.value);
-                            if (gateMsg) setGateMsg("");
-                          }}
-                          placeholder="your answer"
-                          autoComplete="off"
-                          autoCapitalize="off"
-                          autoCorrect="off"
-                          spellCheck={false}
-                          enterKeyHint="go"
-                          disabled={gate !== "locked"}
-                        />
-                        <button
-                          type="submit"
-                          className="lw-go"
-                          aria-label="Open the channel"
-                          disabled={!guess.trim() || guessing || gate !== "locked"}
-                        >
-                          {guessing ? <span className="lw-spin" aria-hidden="true" /> : <Send />}
-                        </button>
-                      </div>
-                      <span className="lw-answer-line" aria-hidden="true">
-                        <span style={{ transform: `scaleX(${lit / BEADS})` }} />
-                      </span>
-                      <p className={`lw-gate-sub${gateMsg ? " err" : ""}`} role="status" aria-live="polite">
-                        {gateMsg ||
-                          (guess.trim() ? (
-                            <>
-                              Press <kbd>Enter</kbd> to end the eclipse
-                            </>
-                          ) : (
-                            "Every letter lights the rim"
-                          ))}
-                      </p>
-                      <div className="lw-hintbox">
-                        {showHint ? (
-                          <p className="lw-hint-text">
-                            <b>Hint</b>
-                            <span>His girl&apos;s nickname.</span>
-                          </p>
-                        ) : (
-                          <button type="button" className="lw-hint-btn" onClick={() => setShowHint(true)}>
-                            Need a hint?
-                          </button>
-                        )}
-                      </div>
-                    </form>
-                  )}
-                </div>
-                <span className="lw-whiteout" aria-hidden="true" />
-              </div>
+              <Tuner
+                phase={gate}
+                code={guess}
+                onCode={keyCode}
+                onSubmit={() => tryAnswer()}
+                busy={guessing}
+                wrongKey={wrong}
+                message={gateMsg}
+                inputRef={answerRef}
+              />
             ) : (
               <>
                 <div className="lw-bar">
