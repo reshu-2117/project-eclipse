@@ -34,6 +34,8 @@ export async function run(cmds: Cmd[]): Promise<unknown[]> {
       headers: { Authorization: `Bearer ${env.token}`, "Content-Type": "application/json" },
       body: JSON.stringify(cmds),
       cache: "no-store",
+      // never let a slow Redis hold a request open: fail fast, and the page retries
+      signal: AbortSignal.timeout(8_000),
     });
     if (!res.ok) throw new Error(`Redis answered ${res.status}`);
     const out = (await res.json()) as { result?: unknown; error?: string }[];
@@ -60,7 +62,7 @@ export function pairs(flat: unknown): Record<string, string> {
 }
 
 // ---------- the file backend ----------
-type Db = { h: Record<string, Record<string, string>>; s: Record<string, string> };
+type Db = { h: Record<string, Record<string, string>>; s: Record<string, string>; z?: Record<string, Record<string, number>> };
 const DIR = path.join(process.cwd(), ".data");
 const FILE = path.join(DIR, "channel.json");
 const OLD = path.join(DIR, "notes.json"); // what the first version kept: a plain array of messages
@@ -88,6 +90,8 @@ function runFile(cmds: Cmd[]): Promise<unknown[]> {
     const out = cmds.map(([op, k, ...a]) => {
       const key = String(k);
       const h = (d.h[key] ??= {});
+      const z = ((d.z ??= {})[key] ??= {});
+      const byScore = () => Object.entries(z).sort((x, y) => x[1] - y[1] || (x[0] < y[0] ? -1 : 1)).map((e) => e[0]);
       switch (String(op).toUpperCase()) {
         case "HVALS":
           return Object.values(h);
@@ -122,6 +126,7 @@ function runFile(cmds: Cmd[]): Promise<unknown[]> {
           for (const x of [key, ...a.map(String)]) {
             delete d.s[x];
             delete d.h[x];
+            delete d.z?.[x];
           }
           return 1;
         case "INCR":
@@ -133,6 +138,36 @@ function runFile(cmds: Cmd[]): Promise<unknown[]> {
         }
         case "LRANGE":
           return [];
+        case "HMGET":
+          return a.map((f) => h[String(f)] ?? null);
+        case "ZADD": {
+          wrote = true;
+          const nx = String(a[0]).toUpperCase() === "NX";
+          const args = nx ? a.slice(1) : a;
+          let added = 0;
+          for (let i = 0; i + 1 < args.length; i += 2) {
+            const m = String(args[i + 1]);
+            if (m in z && nx) continue;
+            if (!(m in z)) added++;
+            z[m] = Number(args[i]);
+          }
+          return added;
+        }
+        case "ZREM":
+          wrote = true;
+          return a.filter((m) => delete z[String(m)]).length;
+        case "ZCARD":
+          return Object.keys(z).length;
+        case "ZRANGE": {
+          // ZRANGE key start stop (by rank, negative counts from the end)
+          const all = byScore();
+          const n = all.length;
+          let lo = Number(a[0]);
+          let hi = Number(a[1]);
+          if (lo < 0) lo = Math.max(0, n + lo);
+          if (hi < 0) hi = n + hi;
+          return all.slice(lo, hi + 1);
+        }
         default:
           throw new Error(`Unsupported command ${op}`);
       }

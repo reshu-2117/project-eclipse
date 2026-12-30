@@ -57,7 +57,10 @@ const TEXT_MAX = 1200;
 const NAME_KEY = "eclipse:my-name";
 const KEYS_KEY = "eclipse:my-keys"; // message id -> the secret that lets this browser edit or unsend it
 const SHIELD_KEY = "eclipse:shield";
-const POLL_MS = 3_500;
+const POLL_MS = 3_000; // nothing happening
+const POLL_LIVE_MS = 900; // a conversation is going on: someone typing, or a message in the last minute
+const LIVE_FOR_MS = 60_000;
+const SEND_TRIES = 8;
 const GROUP_MS = 5 * 60_000;
 const TRAY_MAX = 10;
 const QUICK = ["❤️", "👍", "😂", "😮", "😢", "🙏"];
@@ -160,7 +163,27 @@ function Photo({ att, url, want, onOpen }: { att: Attach; url?: string; want: (a
   );
 }
 
-type Pending = { tmp: string; text: string; at: number; replyTo?: string; item?: Prepared; progress: number; error?: string };
+// id and key are chosen here, once per message, so every retry is the same message to the server: one that
+// already landed comes back as itself instead of being posted twice.
+type Pending = { tmp: string; id: string; key: string; text: string; at: number; replyTo?: string; item?: Prepared; progress: number; error?: string };
+
+function newKey() {
+  const b = new Uint8Array(32);
+  crypto.getRandomValues(b);
+  return btoa(String.fromCharCode(...b)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+function newId() {
+  if (typeof crypto.randomUUID === "function") return crypto.randomUUID();
+  const b = new Uint8Array(16);
+  crypto.getRandomValues(b);
+  b[6] = (b[6] & 0x0f) | 0x40;
+  b[8] = (b[8] & 0x3f) | 0x80;
+  const h = [...b].map((x) => x.toString(16).padStart(2, "0")).join("");
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+}
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+/** Thrown for answers that sending again can't fix (a refused message), so the retry loop stops at once. */
+class Refused extends Error {}
 
 type Props = {
   pass: string;
@@ -228,11 +251,15 @@ export default function Channel({ pass, initial, arriving, onLock, onRefused }: 
   const typingSent = useRef(0);
   const seenSent = useRef(0);
   const urlsRef = useRef(urls);
+  const presenceRef = useRef<Presence[]>([]);
+  const activeRef = useRef(0); // when this person last sent something
+  const queueRef = useRef<Promise<void>>(Promise.resolve());
 
   useEffect(() => {
     verRef.current = ver;
     notesRef.current = notes;
     urlsRef.current = urls;
+    presenceRef.current = presence;
   });
 
   const flash = useCallback((kind: "ok" | "err", msg: string) => setStatus({ kind, msg }), []);
@@ -282,24 +309,55 @@ export default function Channel({ pass, initial, arriving, onLock, onRefused }: 
     [markFresh, isMine],
   );
 
+  // Polls fast while a conversation is going, slowly when it's quiet, and at once when the tab comes back or
+  // a message has just been sent. One poll at a time, and an answer older than what's on screen is ignored.
+  const pollNow = useRef<() => void>(() => {});
   useEffect(() => {
     let live = true;
-    let t: ReturnType<typeof setTimeout>;
+    let busy = false;
+    let again = false;
+    let t: ReturnType<typeof setTimeout> | undefined;
+    const delay = () => {
+      const lastAt = notesRef.current[notesRef.current.length - 1]?.at ?? 0;
+      const active = Date.now() - Math.max(lastAt, activeRef.current) < LIVE_FOR_MS || presenceRef.current.some((p) => p.typing);
+      return active ? POLL_LIVE_MS : POLL_MS;
+    };
     const tick = async () => {
+      clearTimeout(t);
+      if (busy) {
+        again = true;
+        return;
+      }
       if (document.visibilityState === "visible") {
+        busy = true;
         try {
-          const { status: s, d } = await fetchNotes(pass, verRef.current);
+          const asked = verRef.current;
+          const { status: s, d } = await fetchNotes(pass, asked);
           if (!live) return;
           if (s === 401) return onRefused(s, d);
-          if (s === 200) apply(d);
-        } catch {}
+          if (s === 200 && !(typeof d.ver === "number" && d.ver < verRef.current)) apply(d);
+        } catch {
+        } finally {
+          busy = false;
+        }
       }
-      if (live) t = setTimeout(tick, POLL_MS);
+      if (!live) return;
+      if (again) {
+        again = false;
+        t = setTimeout(tick, 0);
+      } else t = setTimeout(tick, delay());
     };
-    t = setTimeout(tick, POLL_MS);
+    pollNow.current = () => void tick();
+    const onVis = () => document.visibilityState === "visible" && tick();
+    document.addEventListener("visibilitychange", onVis);
+    window.addEventListener("focus", onVis);
+    t = setTimeout(tick, POLL_LIVE_MS);
     return () => {
       live = false;
       clearTimeout(t);
+      pollNow.current = () => {};
+      document.removeEventListener("visibilitychange", onVis);
+      window.removeEventListener("focus", onVis);
     };
   }, [pass, apply, onRefused]);
 
@@ -501,7 +559,7 @@ export default function Channel({ pass, initial, arriving, onLock, onRefused }: 
     el.style.height = `${Math.min(el.scrollHeight, 200)}px`;
   }
 
-  function post(body: unknown, onProgress: (p: number) => void): Promise<{ status: number; d: { note?: Note; key?: string; error?: string } }> {
+  function post(body: unknown, onProgress: (p: number) => void): Promise<{ status: number; retryAfter: string | null; d: { note?: Note; key?: string; error?: string } }> {
     return new Promise((ok, no) => {
       const x = new XMLHttpRequest();
       x.open("POST", "/api/notes");
@@ -512,40 +570,95 @@ export default function Channel({ pass, initial, arriving, onLock, onRefused }: 
         try {
           d = JSON.parse(x.responseText);
         } catch {}
-        ok({ status: x.status, d });
+        ok({ status: x.status, retryAfter: x.getResponseHeader("Retry-After"), d });
       };
-      x.onerror = () => no(new Error("Couldn't reach the channel. Check the connection and try again."));
-      x.send(JSON.stringify(body));
+      const lost = () => no(new Error("Couldn't reach the channel. Check the connection and try again."));
+      x.onerror = lost;
+      x.onabort = lost;
+      x.ontimeout = lost;
+      const json = JSON.stringify(body);
+      // a stalled connection never hangs a message: 6 s, plus time for an attachment at a slow ~50 KB/s
+      x.timeout = 6_000 + Math.ceil(json.length / 50);
+      x.send(json);
     });
   }
 
   async function deliver(p: Pending) {
     setPending((list) => list.map((x) => (x.tmp === p.tmp ? { ...x, error: undefined, progress: 0 } : x)));
     const att = p.item ? { name: p.item.name, type: p.item.type, data: p.item.data, w: p.item.w, h: p.item.h, thumb: p.item.thumb } : undefined;
+    const body = { id: p.id, key: p.key, name: myName, text: p.text, replyTo: p.replyTo, att, website: trap };
+    let lastErr = "Couldn't send it. Try again.";
     try {
-      const { status: s, d } = await post({ name: myName, text: p.text, replyTo: p.replyTo, att, website: trap }, (v) =>
-        setPending((list) => list.map((x) => (x.tmp === p.tmp ? { ...x, progress: v } : x))),
-      );
-      if (s === 401) return onLock();
-      if (s < 200 || s >= 300 || !d.note || !d.key) throw new Error(d.error || "Couldn't send it. Try again.");
-      const note = d.note;
-      setKeys((k) => {
-        const next = { ...k, [note.id]: d.key! };
-        localStorage.setItem(KEYS_KEY, JSON.stringify(next));
-        return next;
-      });
-      if (p.item?.preview && note.att) {
-        // show the photo you just sent from memory, instead of downloading it again
-        const preview = p.item.preview;
-        setUrls((u) => ({ ...u, [note.att!.id]: preview }));
+      for (let attempt = 0; attempt < SEND_TRIES; attempt++) {
+        if (attempt) {
+          setPending((list) => list.map((x) => (x.tmp === p.tmp ? { ...x, progress: 0 } : x)));
+        }
+        let res: Awaited<ReturnType<typeof post>> | null = null;
+        try {
+          res = await post(body, (v) => setPending((list) => list.map((x) => (x.tmp === p.tmp ? { ...x, progress: v } : x))));
+        } catch (err) {
+          lastErr = err instanceof Error ? err.message : lastErr;
+        }
+        if (res) {
+          const { status: s, d } = res;
+          if (s === 401) {
+            onLock();
+            return;
+          }
+          if (s >= 200 && s < 300 && d.note && d.key) {
+            const note = d.note;
+            setKeys((k) => {
+              const next = { ...k, [note.id]: d.key! };
+              localStorage.setItem(KEYS_KEY, JSON.stringify(next));
+              return next;
+            });
+            if (p.item?.preview && note.att) {
+              // show the photo you just sent from memory, instead of downloading it again
+              const preview = p.item.preview;
+              setUrls((u) => ({ ...u, [note.att!.id]: preview }));
+            }
+            markFresh([note.id]);
+            stick.current = true;
+            activeRef.current = Date.now();
+            setNotes((n) => (n.some((x) => x.id === note.id) ? n : [...n, note]));
+            setPending((list) => list.filter((x) => x.tmp !== p.tmp));
+            pollNow.current();
+            return;
+          }
+          lastErr = d.error || lastErr;
+          // a message the server refused (too long, bad file, relay full…) won't go through by sending it again
+          if (s >= 400 && s < 500 && s !== 408 && s !== 429) throw new Refused(lastErr);
+          if (s === 429) {
+            const wait = Number(res.retryAfter) || 2;
+            await sleep(Math.min(wait, 15) * 1000);
+            continue;
+          }
+        }
+        // dropped connection, timeout or a server hiccup: back off a little and send the same message again
+        await sleep(Math.min(400 * 2 ** attempt, 6_000) + Math.random() * 250);
       }
-      markFresh([note.id]);
-      stick.current = true;
-      setNotes((n) => [...n.filter((x) => x.id !== note.id), note]);
-      setPending((list) => list.filter((x) => x.tmp !== p.tmp));
+      throw new Error(lastErr);
     } catch (err) {
       setPending((list) => list.map((x) => (x.tmp === p.tmp ? { ...x, error: err instanceof Error ? err.message : "Couldn't send it." } : x)));
     }
+  }
+
+  // Back online: anything that gave up while the connection was gone goes out again by itself
+  const pendingRef = useRef(pending);
+  useEffect(() => {
+    pendingRef.current = pending;
+  });
+  const retryFailed = useRef<() => void>(() => {});
+  retryFailed.current = () => pendingRef.current.filter((x) => x.error).forEach(enqueue);
+  useEffect(() => {
+    const on = () => retryFailed.current();
+    window.addEventListener("online", on);
+    return () => window.removeEventListener("online", on);
+  }, []);
+
+  /** Messages go out one after another, in the order they were written. */
+  function enqueue(p: Pending) {
+    queueRef.current = queueRef.current.then(() => deliver(p)).catch(() => {});
   }
 
   async function send(e?: FormEvent) {
@@ -558,6 +671,8 @@ export default function Channel({ pass, initial, arriving, onLock, onRefused }: 
     const now = Date.now();
     const batch: Pending[] = items.map((item, i) => ({
       tmp: `${now}-${i}-${Math.random().toString(36).slice(2)}`,
+      id: newId(),
+      key: newKey(),
       text: i === 0 ? caption : "",
       at: now + i,
       replyTo: i === 0 ? replyTo?.id : undefined,
@@ -579,7 +694,8 @@ export default function Channel({ pass, initial, arriving, onLock, onRefused }: 
       grow(boxRef.current);
       boxRef.current?.focus();
     });
-    for (const p of batch) await deliver(p);
+    activeRef.current = now;
+    for (const p of batch) enqueue(p);
   }
 
   function onType(v: string) {

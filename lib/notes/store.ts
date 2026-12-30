@@ -8,6 +8,10 @@
 //   never overwrite each other. One reaction per person per message: a new one replaces the old.
 // - Presence (who is typing, how far each person has read) lives in a third hash.
 // - A version number goes up on every change, so the page can ask "anything new?" for one cheap command.
+// - A sorted set orders the messages by time, so the page gets the newest WINDOW of them and the store can keep
+//   thousands without every refresh dragging all of them along.
+// - The page picks a new message's id and secret key itself, so sending again after a dropped connection is safe:
+//   the second try finds the first one and answers with it instead of posting it twice.
 //
 // Whoever sends a message gets a secret key back. Only its SHA-256 is stored; the key is what lets that person
 // edit or unsend it later. People are told apart for reactions and presence by a device secret their browser
@@ -47,7 +51,8 @@ export const NAME_MAX = 40;
 export const TEXT_MAX = 1200;
 export const FILE_MAX = 3 * 1024 * 1024; // a request through a Vercel function tops out at 4.5 MB, base64 included
 export const STORE_MAX = 200 * 1024 * 1024; // leaves room in the free Redis tier's 250 MB
-const KEEP = 500;
+export const KEEP = 20_000;
+export const WINDOW = 600;
 const TYPING_MS = 7_000;
 const HASH = "eclipse:messages";
 const OLD_LIST = "eclipse:notes"; // the first version kept a plain list; it is moved into the hash on read
@@ -55,6 +60,7 @@ const RX = "eclipse:rx";
 const PRESENCE = "eclipse:presence";
 const VER = "eclipse:ver";
 const BYTES = "eclipse:bytes";
+const ORDER = "eclipse:order"; // sorted set: message id, scored by its time
 const FILE = (id: string) => `eclipse:file:${id}`;
 
 export class NotAllowed extends Error {}
@@ -125,7 +131,7 @@ async function getOne(id: string): Promise<Stored | null> {
 /** Everything that removing a message must also remove: its file, its reactions. */
 async function dropCmds(n: Stored, rx?: Record<string, string>): Promise<Cmd[]> {
   const fields = Object.keys(rx ?? pairs(await one("HGETALL", RX))).filter((f) => f.startsWith(`${n.id}|`));
-  const cmds: Cmd[] = [["HDEL", HASH, n.id]];
+  const cmds: Cmd[] = [["HDEL", HASH, n.id], ["ZREM", ORDER, n.id]];
   if (fields.length) cmds.push(["HDEL", RX, ...fields]);
   if (n.att) cmds.push(["DEL", FILE(n.att.id)], ["INCRBY", BYTES, -n.att.size]);
   return cmds;
@@ -142,16 +148,26 @@ export async function pulse(): Promise<{ ver: number; presence: Presence[] }> {
   return { ver: Number(ver) || 0, presence: readPresence(pairs(pres)) };
 }
 
-/** Oldest first, like a conversation. */
-export async function listNotes(): Promise<{ notes: Note[]; ver: number; presence: Presence[] }> {
-  const [first, rx, ver, pres] = (await run([
-    ["HVALS", HASH],
-    ["HGETALL", RX],
-    ["GET", VER],
-    ["HGETALL", PRESENCE],
-  ])) as [string[], unknown, unknown, unknown];
-  let flat = first;
-  if (!flat?.length) {
+/** Rebuilds the time index from the messages hash (first run after the index arrived, or if they drift). */
+async function reindex(): Promise<void> {
+  const all = ((await one("HVALS", HASH)) as string[] | null ?? []).map((x) => parse<Stored>(x)).filter((n): n is Stored => !!n);
+  const cmds: Cmd[] = [["DEL", ORDER]];
+  for (let i = 0; i < all.length; i += 500) {
+    const args: (string | number)[] = [];
+    for (const n of all.slice(i, i + 500)) args.push(n.at, n.id);
+    cmds.push(["ZADD", ORDER, ...args]);
+  }
+  await run(cmds);
+}
+
+/** The newest WINDOW messages, oldest first, like a conversation. */
+export async function listNotes(): Promise<{ notes: Note[]; ver: number; presence: Presence[]; total: number }> {
+  const [count, indexed] = (await run([
+    ["HLEN", HASH],
+    ["ZCARD", ORDER],
+  ])) as [unknown, unknown];
+  let total = Number(count) || 0;
+  if (!total) {
     // the very first version kept a list; move it into the hash once
     const old = (await one("LRANGE", OLD_LIST, 0, -1)) as string[];
     if (old?.length) {
@@ -162,22 +178,43 @@ export async function listNotes(): Promise<{ notes: Note[]; ver: number; presenc
       }
       cmds.push(["DEL", OLD_LIST], ["INCR", VER]);
       await run(cmds);
-      flat = (await one("HVALS", HASH)) as string[];
+      total = Number(await one("HLEN", HASH)) || 0;
     }
   }
-  const notes = (flat ?? []).map((s) => parse<Stored>(s)).filter((n): n is Stored => !!n);
-  return { notes: foldReactions(notes, pairs(rx)), ver: Number(ver) || 0, presence: readPresence(pairs(pres)) };
+  if (total !== Number(indexed)) await reindex();
+  const ids = ((await one("ZRANGE", ORDER, -WINDOW, -1)) as string[] | null) ?? [];
+  const [flat, rx, ver, pres] = (await run([
+    ids.length ? ["HMGET", HASH, ...ids] : ["GET", VER],
+    ["HGETALL", RX],
+    ["GET", VER],
+    ["HGETALL", PRESENCE],
+  ])) as [unknown, unknown, unknown, unknown];
+  const notes = (ids.length && Array.isArray(flat) ? flat : []).map((s) => parse<Stored>(s)).filter((n): n is Stored => !!n);
+  return { notes: foldReactions(notes, pairs(rx)), ver: Number(ver) || 0, presence: readPresence(pairs(pres)), total };
 }
 
 export type Upload = { name: string; type: string; data: string; kind: Attach["kind"]; w?: number; h?: number; thumb?: string; size: number };
 
+let lastAt = 0;
+
 export async function addNote(
   name: string,
   text: string,
-  extra: { replyTo?: string; upload?: Upload } = {},
+  extra: { replyTo?: string; upload?: Upload; id?: string; key?: string } = {},
 ): Promise<{ note: Note; key: string }> {
-  const key = randomBytes(24).toString("base64url");
-  const n: Stored = { id: crypto.randomUUID(), name, text, at: Date.now(), keyHash: sha(key) };
+  const key = extra.key ?? randomBytes(24).toString("base64url");
+  const id = extra.id ?? crypto.randomUUID();
+  if (extra.id) {
+    // a retry of a message that already landed: answer with it, so it is never posted twice
+    const had = await getOne(id);
+    if (had) {
+      if (!keyMatches(had, key)) throw new NotAllowed();
+      return { note: pub(had), key };
+    }
+  }
+  // strictly increasing, so two messages in the same millisecond still keep the order they were sent in
+  lastAt = Math.max(Date.now(), lastAt + 1);
+  const n: Stored = { id, name, text, at: lastAt, keyHash: sha(key) };
   if (extra.replyTo) n.replyTo = extra.replyTo;
   const cmds: Cmd[] = [];
   const u = extra.upload;
@@ -193,15 +230,32 @@ export async function addNote(
     n.att = att;
     cmds.push(["SET", FILE(att.id), JSON.stringify({ type: u.type, name: u.name, data: u.data })]);
   }
-  cmds.push(["HSET", HASH, n.id, JSON.stringify(n)], ["INCR", VER], ["HLEN", HASH]);
+  // one round trip: the message, its place in the order (NX: a lost race never moves the winner), the version
+  cmds.push(["HSETNX", HASH, n.id, JSON.stringify(n)], ["ZADD", ORDER, "NX", n.at, n.id], ["INCR", VER], ["ZCARD", ORDER]);
   const out = await run(cmds);
+  const [wrote, , , card] = out.slice(-4);
+  if (!Number(wrote)) {
+    // two tries of the same message raced each other and the other one won: drop this copy's file
+    if (n.att) await run([["DEL", FILE(n.att.id)], ["INCRBY", BYTES, -n.att.size]]);
+    const had = await getOne(id);
+    if (!had || !keyMatches(had, key)) throw new NotAllowed();
+    return { note: pub(had), key };
+  }
   // keep the store bounded: past KEEP messages, the oldest go (with their files and reactions)
-  if (Number(out[out.length - 1]) > KEEP) {
-    const all = ((await one("HVALS", HASH)) as string[]).map((s) => parse<Stored>(s)).filter((x): x is Stored => !!x);
-    const rx = pairs(await one("HGETALL", RX));
-    const drop: Cmd[] = [];
-    for (const old of all.sort((a, b) => a.at - b.at).slice(0, all.length - KEEP)) drop.push(...(await dropCmds(old, rx)));
-    await run(drop);
+  const over = Number(card) - KEEP;
+  if (over > 0) {
+    const oldIds = ((await one("ZRANGE", ORDER, 0, over - 1)) as string[] | null) ?? [];
+    if (oldIds.length) {
+      const [vals, rxRaw] = await run([["HMGET", HASH, ...oldIds], ["HGETALL", RX]]);
+      const rx = pairs(rxRaw);
+      const drop: Cmd[] = [];
+      for (const [i, raw] of (Array.isArray(vals) ? vals : []).entries()) {
+        const old = parse<Stored>(raw);
+        if (old) drop.push(...(await dropCmds(old, rx)));
+        else drop.push(["ZREM", ORDER, oldIds[i]]);
+      }
+      await run(drop);
+    }
   }
   return { note: pub(n), key };
 }
@@ -296,7 +350,7 @@ export function cleanUpload(raw: unknown): { upload: Upload } | { error: string 
 /** Trims and checks a new message. Returns the clean fields or a reason it was refused. */
 export function cleanNote(
   input: unknown,
-): { name: string; text: string; replyTo?: string; upload?: Upload } | { error: string } {
+): { name: string; text: string; replyTo?: string; upload?: Upload; id?: string; key?: string } | { error: string } {
   const o = (input ?? {}) as Record<string, unknown>;
   if (typeof o.website === "string" && o.website.trim()) return { error: "Refused." }; // bot trap
   const name = typeof o.name === "string" ? o.name.replace(/\s+/g, " ").trim() : "";
@@ -310,8 +364,13 @@ export function cleanNote(
   }
   const t = cleanText(o.text, Boolean(upload));
   if ("error" in t) return t;
-  const out: { name: string; text: string; replyTo?: string; upload?: Upload } = { name, text: t.text };
+  const out: { name: string; text: string; replyTo?: string; upload?: Upload; id?: string; key?: string } = { name, text: t.text };
   if (validId(o.replyTo)) out.replyTo = o.replyTo;
+  // the page's own id and key for this message: both or neither
+  if (validId(o.id) && typeof o.key === "string" && /^[A-Za-z0-9_-]{32,64}$/.test(o.key)) {
+    out.id = o.id;
+    out.key = o.key;
+  }
   if (upload) out.upload = upload;
   return out;
 }

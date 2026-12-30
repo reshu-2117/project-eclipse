@@ -15,9 +15,10 @@ import {
 } from "@/lib/notes/store";
 import { body, fail } from "./shared";
 
-// A light per-instance limit: at most 12 new messages every 20 s from one address
-const WINDOW_MS = 20_000;
-const MAX_POSTS = 12;
+// A per-instance flood guard only: the channel is already behind its code, so it is generous (5 a second,
+// sustained). A message over it isn't lost: the page waits as long as Retry-After says and sends it again.
+const WINDOW_MS = 10_000;
+const MAX_POSTS = 50;
 const posts = new Map<string, number[]>();
 
 /**
@@ -55,11 +56,12 @@ export async function POST(request: Request) {
   const now = Date.now();
   const recent = (posts.get(ip) ?? []).filter((t) => now - t < WINDOW_MS);
   if (recent.length >= MAX_POSTS) {
-    return Response.json({ error: "That's a lot at once. Give it a few seconds." }, { status: 429 });
+    const wait = Math.max(1, Math.ceil((recent[0] + WINDOW_MS - now) / 1000));
+    return Response.json({ error: "That's a lot at once. Give it a few seconds." }, { status: 429, headers: { "Retry-After": String(wait) } });
   }
   try {
-    const out = await addNote(clean.name, clean.text, { replyTo: clean.replyTo, upload: clean.upload });
     posts.set(ip, [...recent, now]);
+    const out = await addNote(clean.name, clean.text, { replyTo: clean.replyTo, upload: clean.upload, id: clean.id, key: clean.key });
     return Response.json(out);
   } catch (e) {
     return fail(e);
